@@ -769,10 +769,8 @@ export function createAgentServer(options) {
   const {
     channelPsk,
     sessionId,
-    osLabel = `${os.type()} ${os.release()} ${os.arch()}`,
     rootDir = process.cwd(),
     jobsDir = path.join(rootDir, 'jobs'),
-    getState = () => ({}),
     onShutdown = () => {},
   } = options;
 
@@ -780,7 +778,6 @@ export function createAgentServer(options) {
     throw new Error('channelPsk is required');
   }
 
-  const startedAt = new Date().toISOString();
   const jobs = new JobStore({ dir: jobsDir });
   const channels = createChannelRegistry({ psk: channelPsk });
 
@@ -1103,16 +1100,9 @@ export function createAgentServer(options) {
     const pathname = url.pathname;
 
     if (method === 'GET' && pathname === '/v1/health') {
-      const state = getState() || {};
-      return sendJson(res, 200, {
-        ok: true,
-        session: sessionId,
-        provider: state.provider,
-        generation: state.generation,
-        url: state.url,
-        os: osLabel,
-        startedAt,
-      });
+      // Public by design: only the session id (already in the endpoint
+      // document) is exposed; everything else stays behind the channel.
+      return sendJson(res, 200, { ok: true, session: sessionId });
     }
 
     // HEAD cannot carry a sealed body (Node strips it), so it is answered plain
@@ -1261,7 +1251,8 @@ export function pickNgrokUrl(json) {
 
 /**
  * The document the control plane polls to find the session's tunnel. It never
- * carries a credential: the URL is the only secret the client needs.
+ * carries a credential: the URL is public, and the session's channel key is
+ * what authenticates and seals every request over it.
  */
 export function buildEndpointDocument({ sessionId, provider, generation, url, osLabel, startedAt = new Date() }) {
   return {
@@ -1676,7 +1667,8 @@ export class TunnelSupervisor {
   }
 
   #spawnOptions() {
-    return { cwd: this.#workDir, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true };
+    // The tunnel child never needs the channel PSK; keep it out of its env.
+    return { cwd: this.#workDir, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: childEnv() };
   }
 
   async #fail(err) {
@@ -2146,7 +2138,11 @@ export function handleTerminalUpgrade({ req, socket, head, channels, hub, getWeb
           try { ws.close(1008, 'channel rejected'); } catch {}
         }
       });
-      ws.on('close', () => { clearTimeout(timer); unpin(); });
+      ws.on('close', () => {
+        clearTimeout(timer);
+        unpin();
+        entry.channel.forgetWs(wsid);
+      });
     }))
     .catch((err) => {
       console.error(`terminal unavailable: ${err?.message ?? err}`);
@@ -2161,6 +2157,9 @@ export function handleTerminalUpgrade({ req, socket, head, channels, hub, getWeb
  */
 export async function main(env = process.env) {
   const config = readAgentEnv(env);
+  // Nothing else in the agent needs the key in `process.env`; dropping it here
+  // keeps it out of every child that does not opt into `childEnv`.
+  delete process.env.CHANNEL_PSK;
   const rootDir = process.cwd();
   const startedAt = new Date();
 
@@ -2220,13 +2219,7 @@ export async function main(env = process.env) {
   serverHandle = createAgentServer({
     channelPsk: decodePsk(config.channelPsk),
     sessionId: config.sessionId,
-    osLabel: config.osLabel,
     rootDir,
-    getState: () => ({
-      url: supervisor.url,
-      provider: config.tunnelType,
-      generation: supervisor.generation,
-    }),
     onShutdown: () => {
       shutdown().finally(() => process.exit(0));
     },
