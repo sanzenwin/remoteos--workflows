@@ -1,0 +1,280 @@
+name: RemoteOS Runner
+
+permissions:
+  contents: write
+
+on:
+  workflow_dispatch:
+    inputs:
+      session-id:
+        required: true
+        description: 'Session ID'
+      username:
+        required: true
+        description: 'Username'
+      os-type:
+        required: true
+        description: 'OS type (linux/macos/windows)'
+      arch:
+        required: false
+        default: ''
+        description: 'CPU architecture for the linux/windows runner (amd64|arm64; macOS is always arm64). Empty means the platform default'
+      tty:
+        required: false
+        default: 'false'
+        description: 'Interactive mode (enables the terminal WebSocket)'
+      timeout-minutes:
+        required: false
+        default: '30'
+        description: 'Job timeout in minutes'
+      tunnel-type:
+        required: false
+        default: 'gradio'
+        description: 'Tunnel backend (gradio|ngrok|cloudflare)'
+
+jobs:
+  tunnel:
+    runs-on: ${{ inputs.os-type == 'macos' && 'macos-latest' || inputs.os-type == 'windows' && (inputs.arch == 'arm64' && 'windows-11-arm' || 'windows-latest') || (inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest') }}
+    timeout-minutes: ${{ fromJSON(inputs.timeout-minutes == '' && '30' || inputs.timeout-minutes) }}
+    env:
+      RUN_ENV_VAL: ${{ secrets[format('RUN_ENV_{0}', inputs.session-id)] }}
+      SESSION_ID: ${{ inputs.session-id }}
+      TUNNEL_TYPE: ${{ inputs.tunnel-type }}
+      TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+      OS_TYPE: ${{ inputs.os-type }}
+      OS_LABEL: ${{ inputs.os-type }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout runner repository
+        uses: actions/checkout@v4
+
+      - name: Provision tunnel binary
+        shell: bash
+        run: |
+          set -eu
+          OS="$OS_TYPE"
+          if [ "$OS" = "macos" ]; then OS="darwin"; fi
+
+          case "${RUNNER_ARCH:-}" in
+            X64)   ARCH="amd64" ;;
+            ARM64) ARCH="arm64" ;;
+            *)
+              echo "Error: unsupported runner architecture (RUNNER_ARCH: '${RUNNER_ARCH:-unset}')"
+              exit 1
+              ;;
+          esac
+
+          OS_LABEL=""
+          case "$OS" in
+            darwin)
+              OS_LABEL="macOS $(sw_vers -productVersion) ${RUNNER_ARCH:-unknown}"
+              ;;
+            linux)
+              OS_LABEL=$(grep -m1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d'"' -f2)
+              ;;
+            windows)
+              OS_LABEL="Windows $(cmd //c ver 2>/dev/null | tr -d '\r\n' | sed -n 's/.*\[Version \([^]]*\)\].*/\1/p')"
+              ;;
+            *)
+              echo "Error: unsupported os-type '$OS_TYPE'"
+              exit 1
+              ;;
+          esac
+          if [ -z "$OS_LABEL" ]; then OS_LABEL="$OS"; fi
+          echo "OS: $OS_LABEL"
+
+          TUNNEL_DIR="/tmp/remoteos-tunnel"
+          mkdir -p "$TUNNEL_DIR"
+
+          EXE=""
+          if [ "$OS" = "windows" ]; then EXE=".exe"; fi
+
+          case "$TUNNEL_TYPE" in
+            gradio)     TUNNEL_BIN="$TUNNEL_DIR/frpc$EXE" ;;
+            ngrok)      TUNNEL_BIN="$TUNNEL_DIR/ngrok$EXE" ;;
+            cloudflare) TUNNEL_BIN="$TUNNEL_DIR/cloudflared$EXE" ;;
+            *)
+              echo "Error: unsupported tunnel-type '$TUNNEL_TYPE' (expected gradio, ngrok or cloudflare)"
+              exit 1
+              ;;
+          esac
+
+          # One binary per run: try the per-repo Release cache first, then the
+          # vendor. The cache is keyed by provider, OS and arch so a windows
+          # amd64 binary is never handed to a linux arm64 runner.
+          ASSET="tunnel-${TUNNEL_TYPE}-${OS}-${ARCH}-v1.tar.gz"
+          CACHE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/tools/${ASSET}"
+          FROM_CACHE=""
+          if curl -fsSL --max-time 120 "$CACHE_URL" -o "/tmp/${ASSET}" 2>/dev/null; then
+            if tar -xzf "/tmp/${ASSET}" -C "$TUNNEL_DIR" 2>/dev/null && [ -f "$TUNNEL_BIN" ]; then
+              FROM_CACHE=1
+              echo "Using cached ${ASSET}"
+            fi
+            rm -f "/tmp/${ASSET}"
+          fi
+
+          if [ -z "$FROM_CACHE" ]; then
+            echo "Cache miss (${ASSET}); downloading ${TUNNEL_TYPE} for ${OS}-${ARCH}"
+            case "$TUNNEL_TYPE" in
+              gradio)
+                # Gradio publishes a bare frpc per platform; the windows asset
+                # carries the .exe suffix.
+                GRADIO_URL="https://cdn-media.huggingface.co/frpc-gradio-0.3/frpc_${OS}_${ARCH}${EXE}"
+                if ! curl -fsSL --max-time 180 "$GRADIO_URL" -o "$TUNNEL_BIN"; then
+                  echo "Error: gradio tunnel download failed (${OS}-${ARCH}): $GRADIO_URL"
+                  exit 1
+                fi
+                ;;
+              ngrok)
+                OS_NGROK="$OS"
+                ARCH_NGROK="$ARCH"
+                if [ "$OS" = "linux" ]; then
+                  NGROK_URL="https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-${OS_NGROK}-${ARCH_NGROK}.tgz"
+                else
+                  NGROK_URL="https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-${OS_NGROK}-${ARCH_NGROK}.zip"
+                fi
+                if ! curl -fsSL --max-time 180 "$NGROK_URL" -o /tmp/ngrok-dl; then
+                  echo "Error: ngrok download failed (${OS}-${ARCH}): $NGROK_URL"
+                  exit 1
+                fi
+                if [ "$OS" = "linux" ]; then
+                  tar -xzf /tmp/ngrok-dl -C "$TUNNEL_DIR" > /dev/null 2>&1 || { echo "Error: ngrok extract failed (${OS}-${ARCH})"; rm -f /tmp/ngrok-dl; exit 1; }
+                else
+                  unzip -qo /tmp/ngrok-dl -d "$TUNNEL_DIR" > /dev/null 2>&1 || { echo "Error: ngrok extract failed (${OS}-${ARCH})"; rm -f /tmp/ngrok-dl; exit 1; }
+                fi
+                rm -f /tmp/ngrok-dl
+                ;;
+              cloudflare)
+                if [ "$OS" = "windows" ] && [ "$ARCH" = "arm64" ]; then
+                  echo "Error: cloudflared publishes no windows-arm64 build (os: $OS, arch: $ARCH)."
+                  echo "  Use an x64 windows runner, or --tunnel gradio or --tunnel ngrok."
+                  exit 1
+                fi
+                OS_CF="$OS"
+                ARCH_CF="$ARCH"
+                if [ "$OS" = "darwin" ]; then
+                  CF_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-${OS_CF}-${ARCH_CF}.tgz"
+                  if ! curl -fsSL --max-time 180 "$CF_URL" -o /tmp/cloudflared.tgz; then
+                    echo "Error: cloudflared download failed (${OS}-${ARCH}): $CF_URL"
+                    exit 1
+                  fi
+                  tar -xzf /tmp/cloudflared.tgz -C "$TUNNEL_DIR" > /dev/null 2>&1 || { echo "Error: cloudflared extract failed (${OS}-${ARCH})"; rm -f /tmp/cloudflared.tgz; exit 1; }
+                  rm -f /tmp/cloudflared.tgz
+                else
+                  CF_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-${OS_CF}-${ARCH_CF}${EXE}"
+                  if ! curl -fsSL --max-time 180 "$CF_URL" -o "$TUNNEL_BIN"; then
+                    echo "Error: cloudflared download failed (${OS}-${ARCH}): $CF_URL"
+                    exit 1
+                  fi
+                fi
+                ;;
+            esac
+          fi
+
+          if [ ! -f "$TUNNEL_BIN" ]; then
+            echo "Error: tunnel binary missing after provisioning: $TUNNEL_BIN"
+            exit 1
+          fi
+          chmod +x "$TUNNEL_BIN" 2>/dev/null || true
+          echo "Tunnel binary ready for ${TUNNEL_TYPE} (${OS}-${ARCH})"
+          # Git Bash's /tmp is %TEMP%, but native Node resolves /tmp/... to
+          # <drive>:\tmp\..., so hand the agent a native Windows path.
+          if [ "$OS" = "windows" ]; then
+            TUNNEL_BIN="$(cygpath -w "$TUNNEL_BIN")"
+          fi
+          {
+            echo "OS_LABEL=$OS_LABEL"
+            echo "TUNNEL_BIN=$TUNNEL_BIN"
+          } >> "$GITHUB_ENV"
+
+      - name: Apply environment variables
+        shell: bash
+        run: |
+          set -eu
+          if [ -z "${RUN_ENV_VAL:-}" ]; then
+            echo "Error: no agent secret was published for session ${SESSION_ID}"
+            exit 1
+          fi
+          # Mask the envelope before parsing it, then mask the tokens it carries.
+          echo "::add-mask::$RUN_ENV_VAL"
+          ENV_FILE="/tmp/remoteos-agent-env"
+          printf '%s' "$RUN_ENV_VAL" | node -e '
+          let d = "";
+          process.stdin.on("data", (c) => { d += c; });
+          process.stdin.on("end", () => {
+            const secret = JSON.parse(d || "{}");
+            const out = [];
+            const push = (k, v) => { if (typeof v === "string" && v !== "") out.push(`${k}=${v}`); };
+            push("AGENT_TOKEN", secret.agentToken);
+            push("TUNNEL_TOKEN", secret.tunnelToken);
+            push("TUNNEL_URL", secret.tunnelUrl);
+            if (secret.env && typeof secret.env === "object") {
+              for (const [k, v] of Object.entries(secret.env)) push(k, v);
+            }
+            process.stdout.write(out.length ? `${out.join("\n")}\n` : "");
+          });
+          ' > "$ENV_FILE"
+          while IFS= read -r line; do
+            case "$line" in
+              AGENT_TOKEN=*|TUNNEL_TOKEN=*) echo "::add-mask::${line#*=}" ;;
+            esac
+          done < "$ENV_FILE"
+          cat "$ENV_FILE" >> "$GITHUB_ENV"
+          rm -f "$ENV_FILE"
+          echo "Applied agent environment for session ${SESSION_ID}"
+
+      - name: Start agent
+        shell: bash
+        run: |
+          if [ "$OS_TYPE" = "linux" ]; then
+            exec sudo -E node _remoteos/agent.mjs
+          fi
+          exec node _remoteos/agent.mjs
+
+      - name: Cleanup endpoint file (always)
+        if: always()
+        shell: bash
+        env:
+          SESSION_ID: ${{ inputs.session-id }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          node -e '
+          const [repository, sessionId, token] = process.argv.slice(1);
+          const url = `https://api.github.com/repos/${repository}/contents/_endpoint/${sessionId}.json`;
+          const headers = {
+            authorization: `Bearer ${token}`,
+            accept: "application/vnd.github+json",
+            "content-type": "application/json",
+            "user-agent": "remoteos-runner",
+          };
+          (async () => {
+            const read = await fetch(url, { headers });
+            if (read.status === 404) {
+              console.log(`No endpoint file for ${sessionId}`);
+              return;
+            }
+            if (!read.ok) {
+              console.error(`Endpoint read failed (${read.status})`);
+              return;
+            }
+            const body = await read.json();
+            const sha = body.sha;
+            if (!sha) {
+              console.log(`Endpoint file for ${sessionId} has no sha`);
+              return;
+            }
+            const removed = await fetch(url, {
+              headers,
+              "method":"DELETE",
+              body: JSON.stringify({ message: `Remove endpoint ${sessionId}`, sha }),
+            });
+            if (!removed.ok && removed.status !== 404) {
+              console.error(`Endpoint delete failed (${removed.status})`);
+              return;
+            }
+            console.log(`Removed endpoint file for ${sessionId}`);
+          })().catch((err) => {
+            console.error(err.message);
+          });
+          ' "$GITHUB_REPOSITORY" "$SESSION_ID" "$GITHUB_TOKEN"
