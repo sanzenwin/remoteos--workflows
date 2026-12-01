@@ -223,8 +223,6 @@ jobs:
           rm -f "$ENV_FILE"
           echo "Applied agent environment for session ${SESSION_ID}"
 
-      - name: Acceptance action
-        run: echo action-ran > /tmp/action-ran
       - name: Start agent
         shell: bash
         run: |
