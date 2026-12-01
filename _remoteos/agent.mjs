@@ -1171,6 +1171,10 @@ export class TunnelSupervisor {
   }
 
   async #supervise() {
+    // The child is spawned with cwd = workDir, which does not exist on a fresh
+    // runner. Only the gradio path used to create it, so cloudflared and ngrok
+    // died with ENOENT before printing a URL.
+    mkdirSync(this.#workDir, { recursive: true });
     while (!this.#stopped) {
       let url;
       try {
