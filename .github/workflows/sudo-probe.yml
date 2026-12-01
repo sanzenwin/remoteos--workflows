@@ -3,20 +3,20 @@ on:
   workflow_dispatch:
 jobs:
   probe:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: probe
         env:
           TUNNEL_TYPE: probe-tunnel
-          SESSION_ID: probe-session
         run: |
-          set +e
+          echo "os=${{ matrix.os }}"
+          cat /etc/os-release | head -1
+          sudo -V | head -1
           export FOO="bar baz"
-          export MULTI="$(printf 'line1\nline2')"
-          export EMPTY=""
           PRESERVE="$(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | paste -sd, -)"
-          echo "list_len=${#PRESERVE}"
-          echo "list_head=$(echo "$PRESERVE" | cut -c1-120)"
-          echo "=== preserved ==="
-          sudo --preserve-env="$PRESERVE" node -e 'for (const k of ["TUNNEL_TYPE","SESSION_ID","FOO","MULTI","EMPTY","AGENT_TOKEN"]) console.log(k+"="+JSON.stringify(process.env[k]))'
-          echo "exit=$?"
+          sudo --preserve-env="$PRESERVE" node -e 'console.log("TUNNEL_TYPE="+JSON.stringify(process.env.TUNNEL_TYPE)+" FOO="+JSON.stringify(process.env.FOO))'
+          echo "preserve_list_exit=$?"
