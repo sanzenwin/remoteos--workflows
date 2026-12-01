@@ -1,0 +1,21 @@
+name: sudo-probe
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: probe
+        env:
+          TUNNEL_TYPE: probe-tunnel
+          SESSION_ID: probe-session
+        run: |
+          set +e
+          echo "=== os ==="; cat /etc/os-release | head -2
+          echo "=== sudo version ==="; sudo -V | head -1
+          echo "=== sudoers.d ==="; sudo cat /etc/sudoers.d/* 2>/dev/null
+          echo "=== -E ==="; sudo -E env | grep -E '^(TUNNEL_TYPE|SESSION_ID)=' || echo "E_DROPPED"
+          echo "=== --preserve-env (all) ==="; sudo --preserve-env env | grep -E '^(TUNNEL_TYPE|SESSION_ID)=' || echo "PRESERVE_ALL_DROPPED"
+          echo "=== --preserve-env=LIST ==="; sudo --preserve-env=TUNNEL_TYPE,SESSION_ID env | grep -E '^(TUNNEL_TYPE|SESSION_ID)=' || echo "PRESERVE_LIST_DROPPED"
+          echo "=== env args ==="; sudo env TUNNEL_TYPE=argv-tunnel SESSION_ID=argv-session env | grep -E '^(TUNNEL_TYPE|SESSION_ID)=' || echo "ENVARGS_DROPPED"
+          echo "=== file ==="; printf 'TUNNEL_TYPE=file-tunnel\nSESSION_ID=file-session\n' > /tmp/probe.env; chmod 600 /tmp/probe.env; sudo bash -c 'set -a; . /tmp/probe.env; set +a; env | grep -E "^(TUNNEL_TYPE|SESSION_ID)="' || echo "FILE_DROPPED"
