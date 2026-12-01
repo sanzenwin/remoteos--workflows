@@ -227,7 +227,12 @@ jobs:
         shell: bash
         run: |
           if [ "$OS_TYPE" = "linux" ]; then
-            exec sudo -E node _remoteos/agent.mjs
+            # sudo-rs (Ubuntu 26.04) ignores -E and bare --preserve-env, so pass
+            # the names explicitly. Build the list from the live environment so
+            # the agent token, tunnel settings and -e variables all survive;
+            # only names reach argv, never values.
+            PRESERVE="$(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | paste -sd, -)"
+            exec sudo --preserve-env="$PRESERVE" node _remoteos/agent.mjs
           fi
           exec node _remoteos/agent.mjs
 
