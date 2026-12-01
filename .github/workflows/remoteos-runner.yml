@@ -169,6 +169,44 @@ jobs:
                 fi
                 ;;
             esac
+
+            # Best-effort warm the tools Release for the next run on this
+            # (type, os, arch). The binary is already usable, so a failed
+            # upload warns and leaves the run healthy.
+            (
+              set +e
+              BUNDLE="/tmp/${ASSET}"
+              rm -f "$BUNDLE"
+              if tar -czf "$BUNDLE" -C "$TUNNEL_DIR" "$(basename "$TUNNEL_BIN")"; then
+                REL_ID=$(curl -s --max-time 20 \
+                  -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+                  "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/tools" \
+                  | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>{try{process.stdout.write(String(JSON.parse(d).id||""))}catch{}})')
+                if [ -z "$REL_ID" ]; then
+                  REL_ID=$(curl -s --max-time 20 -X POST \
+                    -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+                    -H "Content-Type: application/json" \
+                    "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases" \
+                    -d '{"tag_name":"tools","name":"RemoteOS Tools","body":"Prebuilt tunnel binaries","draft":false,"prerelease":false}' \
+                    | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>{try{process.stdout.write(String(JSON.parse(d).id||""))}catch{}})')
+                fi
+                if [ -n "$REL_ID" ]; then
+                  CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 180 -X POST \
+                    -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+                    -H "Content-Type: application/gzip" \
+                    "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${REL_ID}/assets?name=${ASSET}" \
+                    --data-binary @"$BUNDLE")
+                  case "$CODE" in
+                    201) echo "Cached ${ASSET} in the tools Release" ;;
+                    422) echo "Cache ${ASSET} already published" ;;
+                    *) echo "Warning: could not cache ${ASSET} (HTTP ${CODE}); this run is unaffected" ;;
+                  esac
+                else
+                  echo "Warning: could not find or create the tools Release; this run is unaffected"
+                fi
+              fi
+              rm -f "$BUNDLE"
+            ) || true
           fi
 
           if [ ! -f "$TUNNEL_BIN" ]; then
