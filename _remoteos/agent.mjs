@@ -1,6 +1,6 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { spawn as spawnProcess } from 'node:child_process';
-import { closeSync, createReadStream, mkdirSync, openSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync } from 'node:fs';
 import fsp from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
@@ -8,6 +8,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import {
+  newHandshake,
+  channelFromHandshake,
+  decodePsk,
+  canonicalQuery,
+} from './channel.mjs';
 
 /**
  * Pure helpers shared by the runner-side agent. Nothing here touches the
@@ -145,6 +151,9 @@ const MAX_WAIT_MS = 25_000;
 const JOB_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const TUNNEL_TYPES = new Set(['gradio', 'ngrok', 'cloudflare']);
 
+/** Slot on the request holding the decrypted body, so route helpers reuse it. */
+const PLAINTEXT = Symbol('remoteos.plaintext');
+
 class HttpError extends Error {
   constructor(status, code, message) {
     super(message);
@@ -188,7 +197,7 @@ export function readAgentEnv(env = process.env) {
   const osType = env.OS_TYPE || 'linux';
   return {
     sessionId: required('SESSION_ID'),
-    token: required('AGENT_TOKEN'),
+    channelPsk: required('CHANNEL_PSK'),
     port,
     tunnelType,
     tunnelBin: required('TUNNEL_BIN'),
@@ -199,6 +208,17 @@ export function readAgentEnv(env = process.env) {
     osType,
     osLabel: env.OS_LABEL || osType,
   };
+}
+
+/**
+ * Build a child environment that keeps the channel pre-shared key out of every
+ * spawned process. The workflow masks the value, but a child does not need it
+ * and must never inherit it.
+ */
+export function childEnv(extra) {
+  const env = extra ? { ...process.env, ...extra } : { ...process.env };
+  delete env.CHANNEL_PSK;
+  return env;
 }
 
 function shellSpec(command, shell) {
@@ -292,7 +312,7 @@ export class JobStore {
       fdErr = openSync(errPath, 'w');
       child = this.#spawn(spec.file, spec.args, {
         cwd: cwd || os.homedir(),
-        env: env ? { ...process.env, ...env } : process.env,
+        env: childEnv(env),
         stdio: ['ignore', fdOut, fdErr],
         detached: process.platform !== 'win32',
         windowsHide: true,
@@ -417,12 +437,12 @@ function sendJson(res, status, body) {
   res.end(payload);
 }
 
-function isAuthorized(header, token) {
-  const match = typeof header === 'string' ? /^Bearer +(\S+)$/i.exec(header.trim()) : null;
-  return constantTimeEqual(match ? match[1] : '', token);
-}
-
 async function readBody(req) {
+  if (req[PLAINTEXT] !== undefined) {
+    if (req[PLAINTEXT].length > MAX_BODY_BYTES) throw new HttpError(413, 'payload_too_large', 'request body exceeds 32 MiB');
+    return req[PLAINTEXT];
+  }
+
   const declared = req.headers['content-length'];
   if (declared !== undefined) {
     const length = Number(declared);
@@ -482,12 +502,6 @@ function intParam(url, name) {
   return value;
 }
 
-function sendEmpty(res, status) {
-  if (res.writableEnded) return;
-  res.writeHead(status);
-  res.end();
-}
-
 /** ENOENT and ENOTDIR both mean "nothing is at this composite path". */
 function isMissingError(err) {
   return Boolean(err) && (err.code === 'ENOENT' || err.code === 'ENOTDIR');
@@ -514,6 +528,13 @@ async function removeIfExists(file) {
 
 /** Read one chunk, refusing anything over `MAX_CHUNK_BYTES` before it lands. */
 async function readChunkBody(req) {
+  if (req[PLAINTEXT] !== undefined) {
+    // The sealed wire length is not the upload length; enforce the 16 MiB cap
+    // on what the client actually asked us to store.
+    if (req[PLAINTEXT].length > MAX_CHUNK_BYTES) throw new HttpError(413, 'payload_too_large', 'chunk exceeds 16 MiB');
+    return req[PLAINTEXT];
+  }
+
   const declared = req.headers['content-length'];
   if (declared !== undefined) {
     const length = Number(declared);
@@ -564,7 +585,28 @@ async function collectTree(root, dir, out) {
   return out;
 }
 
-async function serveFile(req, res, url) {
+async function readFileRange(file, start, end) {
+  const length = end - start + 1;
+  const handle = await fsp.open(file, 'r');
+  try {
+    const buffer = Buffer.alloc(length);
+    let filled = 0;
+    while (filled < length) {
+      const { bytesRead } = await handle.read(buffer, filled, length - filled, start + filled);
+      if (bytesRead <= 0) break;
+      filled += bytesRead;
+    }
+    return buffer.subarray(0, filled);
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Read the requested bytes into a Buffer instead of streaming them: the whole
+ * response is sealed at once, so it must be materialized before it is written.
+ */
+async function serveFile(req, url) {
   const file = absoluteParam(url, 'path');
   let stats;
   try {
@@ -582,36 +624,150 @@ async function serveFile(req, res, url) {
     throw new HttpError(416, 'range_not_satisfiable', 'requested range is not satisfiable');
   }
 
+  // A whole-file response must fit the body cap; larger files are fetched in
+  // bounded ranges by the client.
+  if (!range && stats.size > MAX_BODY_BYTES) {
+    throw new HttpError(413, 'payload_too_large', 'range required for large files');
+  }
+
   const headers = { 'accept-ranges': 'bytes', 'content-type': 'application/octet-stream' };
   if (range) {
     headers['content-range'] = `bytes ${range.start}-${range.end}/${stats.size}`;
-    headers['content-length'] = range.end - range.start + 1;
-    res.writeHead(206, headers);
-  } else {
-    headers['content-length'] = stats.size;
-    res.writeHead(200, headers);
+    return { status: 206, headers, body: await readFileRange(file, range.start, range.end) };
   }
+  return { status: 200, headers, body: await fsp.readFile(file) };
+}
 
-  if (req.method === 'HEAD' || stats.size === 0) {
-    res.end();
-    return;
+const MEMO_LIMIT = 128;
+const MEMO_BODY_LIMIT = 1024 * 1024;
+const HANDSHAKE_WINDOW_MS = 60_000;
+
+/** A route result: status, headers and the plaintext body to seal. */
+function json(status, body) {
+  return {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8' },
+    body: Buffer.from(JSON.stringify(body)),
+  };
+}
+
+function empty(status) {
+  return { status, headers: {}, body: Buffer.alloc(0) };
+}
+
+function errorResult(err) {
+  if (err instanceof HttpError) {
+    return json(err.status, { error: { code: err.code, message: err.message } });
   }
+  return json(500, { error: { code: 'internal_error', message: 'internal error' } });
+}
 
-  const stream = createReadStream(file, range ? { start: range.start, end: range.end } : undefined);
-  stream.on('error', () => res.destroy());
-  // A client that disconnects mid-download must not leave the source fd open.
-  res.on('close', () => stream.destroy());
-  stream.pipe(res);
+function writeRaw(res, status, headers, body) {
+  if (res.writableEnded) return;
+  res.writeHead(status, headers);
+  res.end(body);
+}
+
+/**
+ * Mint, track and expire sealed channels. A session is born at `/v1/hello`,
+ * refreshed by traffic, optionally pinned by a terminal, and swept when idle.
+ */
+function createChannelRegistry({ psk, ttlMs = 600_000, maxHandshakes = 60, now = Date.now }) {
+  if (!Buffer.isBuffer(psk) || psk.length !== 32) throw new Error('psk must be 32 bytes');
+
+  const sessions = new Map();
+  let handshakes = [];
+
+  const pruneHandshakes = (current) => {
+    handshakes = handshakes.filter((at) => current - at < HANDSHAKE_WINDOW_MS);
+  };
+
+  const handshake = (msg) => {
+    const current = now();
+    pruneHandshakes(current);
+    if (handshakes.length >= maxHandshakes) {
+      throw new HttpError(429, 'too_many_handshakes', 'too many handshakes');
+    }
+    // Count the attempt before doing any DH work: a bad PSK fails inside recv,
+    // and that unauthenticated path is exactly what the limiter must throttle.
+    handshakes.push(current);
+    const responder = newHandshake(psk, false);
+    responder.recv(msg);
+    // send() completes the handshake; channelFromHandshake rejects incomplete state.
+    const reply = responder.send();
+    const sid = randomBytes(12).toString('hex');
+    const channel = channelFromHandshake(responder, sid);
+    sessions.set(sid, { channel, lastUsed: current, pinned: 0, memo: new Map() });
+    return { sid, msg: reply };
+  };
+
+  const get = (sid) => {
+    const entry = sessions.get(sid);
+    if (!entry) return undefined;
+    if (entry.pinned === 0 && now() - entry.lastUsed > ttlMs) {
+      sessions.delete(sid);
+      return undefined;
+    }
+    return entry;
+  };
+
+  const touch = (sid) => {
+    const entry = sessions.get(sid);
+    if (entry) entry.lastUsed = now();
+  };
+
+  const pin = (sid) => {
+    const entry = sessions.get(sid);
+    if (!entry) return () => {};
+    entry.pinned += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      entry.pinned = Math.max(0, entry.pinned - 1);
+    };
+  };
+
+  const sweep = () => {
+    const current = now();
+    pruneHandshakes(current);
+    for (const [sid, entry] of sessions) {
+      if (entry.pinned === 0 && current - entry.lastUsed > ttlMs) sessions.delete(sid);
+    }
+  };
+
+  const memoGet = (sid, key) => {
+    const entry = sessions.get(sid);
+    return entry ? entry.memo.get(key) : undefined;
+  };
+
+  const memoSet = (sid, key, value) => {
+    const entry = sessions.get(sid);
+    if (!entry) return;
+    // A long-poll burst can carry a multi-megabyte body; caching it would pin
+    // memory for no benefit.
+    if (value.body.length > MEMO_BODY_LIMIT) return;
+    if (!entry.memo.has(key) && entry.memo.size >= MEMO_LIMIT) {
+      entry.memo.delete(entry.memo.keys().next().value);
+    }
+    entry.memo.set(key, value);
+  };
+
+  const timer = setInterval(sweep, 60_000);
+  timer.unref?.();
+  const stop = () => clearInterval(timer);
+
+  return { handshake, get, touch, pin, sweep, memoGet, memoSet, stop };
 }
 
 /**
  * Build the loopback HTTP API. The returned server is not listening yet; the
- * caller owns `listen`. Every route except `GET /v1/health` needs the bearer
- * token, which is only ever read from the Authorization header.
+ * caller owns `listen`. Every route except `GET /v1/health`, `POST /v1/hello`
+ * and a plain `HEAD` requires a sealed channel frame.
  */
 export function createAgentServer(options) {
   const {
-    token,
+    channelPsk,
     sessionId,
     osLabel = `${os.type()} ${os.release()} ${os.arch()}`,
     rootDir = process.cwd(),
@@ -620,32 +776,49 @@ export function createAgentServer(options) {
     onShutdown = () => {},
   } = options;
 
+  if (!Buffer.isBuffer(channelPsk) || channelPsk.length !== 32) {
+    throw new Error('channelPsk is required');
+  }
+
   const startedAt = new Date().toISOString();
   const jobs = new JobStore({ dir: jobsDir });
+  const channels = createChannelRegistry({ psk: channelPsk });
 
-  const handle = async (req, res) => {
-    const url = new URL(req.url || '/', 'http://localhost');
-    const method = req.method || 'GET';
-    const pathname = url.pathname;
-
-    if (method === 'GET' && pathname === '/v1/health') {
-      const state = getState() || {};
-      return sendJson(res, 200, {
-        ok: true,
-        session: sessionId,
-        provider: state.provider,
-        generation: state.generation,
-        url: state.url,
-        os: osLabel,
-        startedAt,
-      });
+  const handleHello = async (req, res) => {
+    try {
+      const body = await readJson(req);
+      if (typeof body.msg !== 'string' || body.msg === '') die('msg is required');
+      const { sid, msg } = channels.handshake(Buffer.from(body.msg, 'base64'));
+      return sendJson(res, 200, { sid, msg: msg.toString('base64') });
+    } catch (err) {
+      // Only the rate limit is worth telling the caller apart from a bad key.
+      if (err instanceof HttpError && err.status === 429) {
+        return sendJson(res, 429, { error: { code: err.code, message: err.message } });
+      }
+      return sendJson(res, 401, { error: { code: 'handshake_failed', message: 'handshake failed' } });
     }
+  };
 
-    if (!isAuthorized(req.headers.authorization, token)) {
-      req.resume();
-      return sendJson(res, 401, { error: { code: 'unauthorized', message: 'missing or invalid bearer token' } });
+  const sendSealed = (res, entry, route, n, result, memoKey) => {
+    if (res.writableEnded) return;
+    const sealed = entry.channel.sealResponse({ ...route, rn: n, body: result.body });
+    const headers = { ...result.headers };
+    headers['content-type'] = 'application/octet-stream';
+    headers['content-length'] = sealed.sealed.length;
+    headers['cache-control'] = 'no-store';
+    headers['x-remoteos-seq'] = String(sealed.n);
+    headers['x-remoteos-req'] = String(n);
+    // Bulk range reads are re-read, and a replay repeats the same counter and
+    // ciphertext so the client can authenticate it without running the work twice.
+    if (memoKey !== null && !(route.method === 'GET' && route.path === '/v1/files')) {
+      channels.memoSet(entry.channel.sid, memoKey, { status: result.status, headers, body: sealed.sealed });
     }
+    res.writeHead(result.status, headers);
+    res.end(sealed.sealed);
+    result.after?.();
+  };
 
+  const dispatch = async (req, url, method, pathname) => {
     const parts = pathname.split('/').filter(Boolean);
 
     if (method === 'POST' && pathname === '/v1/exec') {
@@ -657,7 +830,7 @@ export function createAgentServer(options) {
         cwd: body.cwd,
         env: body.env,
       });
-      return sendJson(res, 200, result);
+      return json(200, result);
     }
 
     if (method === 'GET' && pathname === '/v1/stat') {
@@ -666,11 +839,11 @@ export function createAgentServer(options) {
       try {
         stats = await fsp.stat(target);
       } catch (err) {
-        if (isMissingError(err)) return sendJson(res, 200, { type: 'missing' });
+        if (isMissingError(err)) return json(200, { type: 'missing' });
         throw err;
       }
-      if (stats.isDirectory()) return sendJson(res, 200, { type: 'dir' });
-      return sendJson(res, 200, { type: 'file', size: stats.size });
+      if (stats.isDirectory()) return json(200, { type: 'dir' });
+      return json(200, { type: 'file', size: stats.size });
     }
 
     if (method === 'GET' && pathname === '/v1/tree') {
@@ -685,7 +858,7 @@ export function createAgentServer(options) {
       if (!stats.isDirectory()) die('path is not a directory');
       const entries = await collectTree(root, root, []);
       entries.sort((a, b) => (a.relative < b.relative ? -1 : a.relative > b.relative ? 1 : 0));
-      return sendJson(res, 200, entries);
+      return json(200, entries);
     }
 
     if (method === 'POST' && pathname === '/v1/mkdir') {
@@ -696,16 +869,16 @@ export function createAgentServer(options) {
         await fsp.mkdir(target);
       } catch (err) {
         if (err && err.code === 'EEXIST') {
-          if ((await fsp.stat(target)).isDirectory()) return sendEmpty(res, 204);
+          if ((await fsp.stat(target)).isDirectory()) return empty(200);
           throw new HttpError(409, 'not_a_directory', 'path is a file');
         }
         throw err;
       }
-      return sendEmpty(res, 204);
+      return empty(200);
     }
 
-    if (method === 'GET' || method === 'HEAD') {
-      if (pathname === '/v1/files') return serveFile(req, res, url);
+    if (method === 'GET') {
+      if (pathname === '/v1/files') return serveFile(req, url);
 
       if (pathname === '/v1/files/status') {
         const target = absoluteParam(url, 'path');
@@ -714,7 +887,7 @@ export function createAgentServer(options) {
         const received = mergeRanges(covered)
           .map(([start, end]) => [Math.max(0, start), Math.min(size, end)])
           .filter(([start, end]) => end > start);
-        return sendJson(res, 200, { received, missing: missingRanges(covered, size) });
+        return json(200, { received, missing: missingRanges(covered, size) });
       }
     }
 
@@ -747,7 +920,7 @@ export function createAgentServer(options) {
         await handle.close();
       }
       await fsp.appendFile(target + JOURNAL_SUFFIX, journalLine(offset, offset + body.length));
-      return sendEmpty(res, 204);
+      return empty(200);
     }
 
     if (method === 'POST' && pathname === '/v1/files/complete') {
@@ -778,7 +951,7 @@ export function createAgentServer(options) {
       if (!partStats && destStats && destStats.isFile() && destStats.size === size) {
         // Drop a journal left behind by a crash between rename and unlink.
         await removeIfExists(journal);
-        return sendEmpty(res, 204);
+        return empty(200);
       }
 
       if (size === 0) {
@@ -786,11 +959,11 @@ export function createAgentServer(options) {
         await fsp.writeFile(target, Buffer.alloc(0));
         await removeIfExists(part);
         await removeIfExists(journal);
-        return sendEmpty(res, 204);
+        return empty(200);
       }
 
       if (!partStats) {
-        return sendJson(res, 409, { error: { code: 'incomplete', missing: missingRanges([], size) } });
+        return json(409, { error: { code: 'incomplete', missing: missingRanges([], size) } });
       }
 
       let text = '';
@@ -802,12 +975,12 @@ export function createAgentServer(options) {
       const missing = missingRanges(parseJournal(text), size);
       if (missing.length > 0) {
         // Leave `.rpart` and the journal alone so the upload can resume.
-        return sendJson(res, 409, { error: { code: 'incomplete', missing } });
+        return json(409, { error: { code: 'incomplete', missing } });
       }
       if (partStats.size !== size) {
         // Journal coverage without matching bytes means the partial is stale;
         // never rename it over the destination.
-        return sendJson(res, 409, {
+        return json(409, {
           error: { code: 'size_mismatch', message: `.rpart is ${partStats.size} bytes, expected ${size}` },
         });
       }
@@ -822,7 +995,7 @@ export function createAgentServer(options) {
       if (body.mode !== undefined) await fsp.chmod(part, body.mode);
       await fsp.rename(part, target);
       await removeIfExists(journal);
-      return sendEmpty(res, 204);
+      return empty(200);
     }
 
     if (method === 'DELETE' && pathname === '/v1/files') {
@@ -842,7 +1015,7 @@ export function createAgentServer(options) {
       // destination, so a later upload cannot inherit stale coverage.
       await removeIfExists(target + PART_SUFFIX);
       await removeIfExists(target + JOURNAL_SUFFIX);
-      return sendEmpty(res, 204);
+      return empty(200);
     }
 
     if (method === 'POST' && pathname === '/v1/copy') {
@@ -857,7 +1030,7 @@ export function createAgentServer(options) {
       }
       await ensureDirectory(path.dirname(dest));
       await fsp.cp(src, dest, { recursive: true, force: true });
-      return sendEmpty(res, 204);
+      return empty(200);
     }
 
     if (parts[0] === 'v1' && parts[1] === 'jobs' && parts[2] !== undefined) {
@@ -882,10 +1055,10 @@ export function createAgentServer(options) {
             stderr: cursorParam(url.searchParams.get('stderr')),
             waitMs,
           });
-          return sendJson(res, 200, job);
+          return json(200, job);
         } catch (err) {
           if (err && err.code === 'job_not_found') {
-            return sendJson(res, 404, { error: { code: 'job_not_found', message: 'job not found' } });
+            return json(404, { error: { code: 'job_not_found', message: 'job not found' } });
           }
           throw err;
         }
@@ -895,32 +1068,121 @@ export function createAgentServer(options) {
         const body = await readJson(req);
         if (typeof body.signal !== 'string' || body.signal === '') die('signal is required');
         if (!jobs.signal(jobId, body.signal.toUpperCase())) {
-          return sendJson(res, 404, { error: { code: 'job_not_found', message: 'job not found' } });
+          return json(404, { error: { code: 'job_not_found', message: 'job not found' } });
         }
-        return sendJson(res, 200, { ok: true });
+        return json(200, { ok: true });
       }
 
       if (method === 'POST' && parts.length === 4 && parts[3] === 'cancel') {
         await readBody(req);
         if (!jobs.cancel(jobId)) {
-          return sendJson(res, 404, { error: { code: 'job_not_found', message: 'job not found' } });
+          return json(404, { error: { code: 'job_not_found', message: 'job not found' } });
         }
-        return sendJson(res, 200, { ok: true });
+        return json(200, { ok: true });
       }
     }
 
     if (method === 'POST' && pathname === '/v1/shutdown') {
       await readBody(req);
-      sendJson(res, 200, { ok: true });
-      setImmediate(() => {
-        Promise.resolve()
-          .then(onShutdown)
-          .catch(() => {});
-      });
-      return;
+      return {
+        ...json(200, { ok: true }),
+        after: () => setImmediate(() => {
+          Promise.resolve()
+            .then(onShutdown)
+            .catch(() => {});
+        }),
+      };
     }
 
     throw new HttpError(404, 'not_found', 'not found');
+  };
+
+  const handle = async (req, res) => {
+    const url = new URL(req.url || '/', 'http://localhost');
+    const method = req.method || 'GET';
+    const pathname = url.pathname;
+
+    if (method === 'GET' && pathname === '/v1/health') {
+      const state = getState() || {};
+      return sendJson(res, 200, {
+        ok: true,
+        session: sessionId,
+        provider: state.provider,
+        generation: state.generation,
+        url: state.url,
+        os: osLabel,
+        startedAt,
+      });
+    }
+
+    // HEAD cannot carry a sealed body (Node strips it), so it is answered plain
+    // and never used by the client.
+    if (method === 'HEAD') {
+      req.resume();
+      return sendJson(res, 405, { error: { code: 'head_not_supported', message: 'HEAD is not supported' } });
+    }
+
+    if (method === 'POST' && pathname === '/v1/hello') return handleHello(req, res);
+
+    const sid = req.headers['x-remoteos-channel'];
+    const entry = typeof sid === 'string' ? channels.get(sid) : undefined;
+    if (!entry) {
+      req.resume();
+      return sendJson(res, 401, { error: { code: 'channel_unknown' } });
+    }
+
+    const n = Number(req.headers['x-remoteos-seq']);
+    if (!Number.isSafeInteger(n) || n < 1) {
+      req.resume();
+      return sendJson(res, 400, { error: { code: 'bad_seq' } });
+    }
+
+    const route = { method, path: pathname, query: url.searchParams, range: req.headers.range ?? null };
+    const memoKey = JSON.stringify([sid, n, method, pathname, canonicalQuery(url.searchParams), route.range]);
+
+    // Decrypt first, memo second. Decrypting first means a relay cannot reuse a
+    // counter with different ciphertext and still get the cached answer: the
+    // replay check rejects it before the memo is consulted. An identical retry
+    // decrypts again and then hits the memo, so the operation still runs once.
+    const tag = req.headers['x-remoteos-auth'];
+    if (typeof tag === 'string'
+        && ((req.headers['content-length'] && req.headers['content-length'] !== '0')
+          || req.headers['transfer-encoding'])) {
+      req.resume();
+      return sendJson(res, 400, { error: { code: 'bad_request' } });
+    }
+    let sealedRequest;
+    try {
+      if (typeof tag === 'string') {
+        req.resume();
+        sealedRequest = Buffer.from(tag, 'base64url');
+      } else {
+        sealedRequest = await readBody(req);
+      }
+    } catch (err) {
+      return sendSealed(res, entry, route, n, errorResult(err), null);
+    }
+
+    let plaintext;
+    try {
+      plaintext = entry.channel.openRequest({ ...route, n, sealed: sealedRequest });
+    } catch {
+      return sendJson(res, 401, { error: { code: 'channel_rejected' } });
+    }
+    channels.touch(sid);
+
+    const memo = channels.memoGet(sid, memoKey);
+    if (memo) return writeRaw(res, memo.status, memo.headers, memo.body);
+
+    req[PLAINTEXT] = plaintext;
+
+    let result;
+    try {
+      result = await dispatch(req, url, method, pathname);
+    } catch (err) {
+      result = errorResult(err);
+    }
+    return sendSealed(res, entry, route, n, result, memoKey);
   };
 
   const server = createServer((req, res) => {
@@ -944,6 +1206,7 @@ export function createAgentServer(options) {
   server.requestTimeout = 300_000;
 
   const close = async () => {
+    channels.stop();
     await new Promise((resolve) => {
       server.close(() => resolve());
       if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
@@ -951,8 +1214,9 @@ export function createAgentServer(options) {
     await jobs.close();
   };
 
-  return { server, jobs, close };
+  return { server, jobs, channels, close };
 }
+
 
 /* ------------------------------------------------------------------------- *
  * Tunnel supervision and endpoint publishing
@@ -1001,7 +1265,8 @@ export function pickNgrokUrl(json) {
  */
 export function buildEndpointDocument({ sessionId, provider, generation, url, osLabel, startedAt = new Date() }) {
   return {
-    v: 1,
+    v: 2,
+    channel: 'noise-psk-v1',
     session: sessionId,
     provider,
     generation,
@@ -1450,6 +1715,7 @@ const TERM_INPUT = 0x00;
 const TERM_OUTPUT = 0x01;
 const TERM_RESIZE = 0x02;
 const TERM_EXIT = 0x03;
+const TERM_ATTACH = 0x04;
 
 const ptyModuleCache = new Map();
 
@@ -1497,10 +1763,66 @@ function termFrame(type, payload) {
   return Buffer.concat([Buffer.from([type]), Buffer.from(payload)]);
 }
 
-function intParamOrUndefined(raw) {
-  if (raw === null || raw === '') return undefined;
-  const value = Number(raw);
-  return Number.isInteger(value) && value > 0 ? value : undefined;
+/**
+ * Decode the first plaintext terminal frame: `[0x04][JSON]`. The payload only
+ * selects an existing PTY or seeds a new one; it cannot carry a credential.
+ */
+export function parseAttachFrame(plaintext) {
+  if (plaintext.length < 2 || plaintext[0] !== TERM_ATTACH) {
+    throw new Error('first terminal frame must be attach');
+  }
+  const value = JSON.parse(plaintext.subarray(1).toString('utf8'));
+  if (!value || typeof value !== 'object') throw new Error('invalid attach frame');
+  return {
+    termId: typeof value.termId === 'string' && value.termId !== '' ? value.termId : undefined,
+    command: typeof value.command === 'string' ? value.command : undefined,
+    cols: Number.isInteger(value.cols) ? value.cols : undefined,
+    rows: Number.isInteger(value.rows) ? value.rows : undefined,
+    resume: value.resume === true,
+  };
+}
+
+/**
+ * Present a sealed WebSocket to the terminal hub. Outgoing frames are sealed
+ * as `s2c`; incoming frames are opened and pushed by the upgrade handler, which
+ * owns the raw socket's `message` listener so nothing is delivered twice.
+ */
+export function sealTerminalSocket(socket, wsChannel) {
+  const queued = [];
+  let messageHandler;
+  const wrapped = {
+    send: (plaintext) => socket.send(wsChannel.seal('s2c', Buffer.from(plaintext))),
+    on(event, handler) {
+      if (event === 'message') {
+        messageHandler = handler;
+        for (const frame of queued.splice(0)) handler(frame);
+      } else {
+        socket.on(event, handler);
+      }
+      return wrapped;
+    },
+    off(event, handler) {
+      if (event === 'message') {
+        if (messageHandler === handler) messageHandler = undefined;
+      } else {
+        socket.off?.(event, handler);
+      }
+      return wrapped;
+    },
+    removeListener(event, handler) { return wrapped.off(event, handler); },
+    close: (...args) => socket.close(...args),
+    destroy: (...args) => socket.destroy?.(...args),
+    get readyState() { return socket.readyState; },
+    // Called by the upgrade handler for every opened incoming frame.
+    push(frame) {
+      let plaintext;
+      try { plaintext = wsChannel.open('c2s', Buffer.from(frame)); }
+      catch { try { socket.close(1008, 'channel rejected'); } catch {} return; }
+      if (messageHandler) messageHandler(plaintext);
+      else queued.push(plaintext);
+    },
+  };
+  return wrapped;
 }
 
 /**
@@ -1609,7 +1931,7 @@ export function createTerminalHub(options = {}) {
       name: 'xterm-256color',
       cols,
       rows,
-      env: opts.env ? { ...process.env, ...opts.env } : process.env,
+      env: childEnv(opts.env),
       cwd: opts.cwd || os.homedir(),
     });
 
@@ -1762,17 +2084,74 @@ export function computeWatchdogMs(timeoutMinutes) {
  * Entrypoint
  * ------------------------------------------------------------------------- */
 
-function rejectUpgrade(socket, status, message) {
+function rejectUpgrade(socket, status, message, code) {
+  const body = code === undefined ? '' : JSON.stringify({ error: { code } });
+  const headers = code === undefined
+    ? 'Connection: close\r\nContent-Length: 0\r\n'
+    : `Connection: close\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\n`;
   try {
-    socket.write(`HTTP/1.1 ${status} ${message}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    socket.end(`HTTP/1.1 ${status} ${message}\r\n${headers}\r\n${body}`);
   } catch {
     // The peer may already be gone.
+    try {
+      socket.destroy();
+    } catch {
+      // Already destroyed.
+    }
   }
+}
+
+/**
+ * Route a terminal upgrade into the channel registry. The request carries only
+ * the session id and the WebSocket id: the PSK never appears in the URL, the
+ * headers or a log. `handleUpgrade` owns the raw socket from here on.
+ */
+export function handleTerminalUpgrade({ req, socket, head, channels, hub, getWebSocketServer, reject = rejectUpgrade }) {
+  let url;
   try {
-    socket.destroy();
+    url = new URL(req.url || '/', 'http://localhost');
   } catch {
-    // Already destroyed.
+    return reject(socket, 400, 'Bad Request');
   }
+  if (url.pathname !== '/v1/term') return reject(socket, 404, 'Not Found');
+  const sid = req.headers['x-remoteos-channel'];
+  const wsid = req.headers['x-remoteos-wsid'];
+  const entry = typeof sid === 'string' ? channels.get(sid) : undefined;
+  if (!entry || typeof wsid !== 'string' || !/^[0-9a-f]{16}$/.test(wsid)) {
+    return reject(socket, 401, 'Unauthorized', 'channel_unknown');
+  }
+  const wsChannel = entry.channel.wsChannel(wsid);
+  getWebSocketServer()
+    .then((wss) => wss.handleUpgrade(req, socket, head, (ws) => {
+      const unpin = channels.pin(sid);
+      const sealed = sealTerminalSocket(ws, wsChannel);
+      let attached = false;
+      const timer = setTimeout(() => { try { ws.close(1008, 'attach timeout'); } catch {} }, 10_000);
+      timer.unref?.();
+      ws.on('message', (data) => {
+        try {
+          if (!attached) {
+            const plaintext = wsChannel.open('c2s', Buffer.from(data));
+            clearTimeout(timer);
+            const opts = parseAttachFrame(plaintext);
+            attached = true;
+            hub.attach(sealed, opts).catch((err) => {
+              console.error(`terminal attach failed: ${err?.message ?? err}`);
+              try { ws.close(1011, 'attach failed'); } catch {}
+            });
+            return;
+          }
+          sealed.push(data);
+        } catch {
+          try { ws.close(1008, 'channel rejected'); } catch {}
+        }
+      });
+      ws.on('close', () => { clearTimeout(timer); unpin(); });
+    }))
+    .catch((err) => {
+      console.error(`terminal unavailable: ${err?.message ?? err}`);
+      reject(socket, 500, 'Internal Server Error');
+    });
 }
 
 /**
@@ -1839,7 +2218,7 @@ export async function main(env = process.env) {
   });
 
   serverHandle = createAgentServer({
-    token: config.token,
+    channelPsk: decodePsk(config.channelPsk),
     sessionId: config.sessionId,
     osLabel: config.osLabel,
     rootDir,
@@ -1880,62 +2259,15 @@ export async function main(env = process.env) {
         await ensurePtyModules({ dir: DEFAULT_PTY_DIR });
         const require = createRequire(path.join(DEFAULT_PTY_DIR, 'index.js'));
         const { WebSocketServer } = require('ws');
-        const wss = new WebSocketServer({ noServer: true });
-        wss.on('connection', (socket, req) => {
-          const url = new URL(req.url || '/', 'http://localhost');
-          const rawCommand = req.headers['x-remoteos-command'];
-          let command;
-          if (typeof rawCommand === 'string' && rawCommand !== '') {
-            try {
-              command = Buffer.from(rawCommand, 'base64url').toString('utf8');
-            } catch {
-              command = undefined;
-            }
-          }
-          hub.attach(socket, {
-            termId: url.searchParams.get('term') || undefined,
-            command,
-            cols: intParamOrUndefined(url.searchParams.get('cols')),
-            rows: intParamOrUndefined(url.searchParams.get('rows')),
-            resume: url.searchParams.get('resume') === '1',
-          }).catch((err) => {
-            // Log the message only: this path must never print the token.
-            console.error(`terminal attach failed: ${err && err.message ? err.message : err}`);
-            try {
-              socket.close();
-            } catch {
-              // Already closed.
-            }
-          });
-        });
-        return wss;
+        return new WebSocketServer({ noServer: true });
       })();
       wssPromise.catch(() => { wssPromise = null; });
     }
     return wssPromise;
   };
 
-  serverHandle.server.on('upgrade', (req, socket, head) => {
-    let url;
-    try {
-      url = new URL(req.url || '/', 'http://localhost');
-    } catch {
-      return rejectUpgrade(socket, 400, 'Bad Request');
-    }
-    if (url.pathname !== '/v1/term') return rejectUpgrade(socket, 404, 'Not Found');
-    // The token is accepted only from the Authorization header, never from the
-    // query string, so it cannot leak into tunnel or proxy access logs.
-    if (!isAuthorized(req.headers.authorization, config.token)) {
-      return rejectUpgrade(socket, 401, 'Unauthorized');
-    }
-
-    getWebSocketServer()
-      .then((wss) => wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req)))
-      .catch((err) => {
-        console.error(`terminal unavailable: ${err && err.message ? err.message : err}`);
-        rejectUpgrade(socket, 500, 'Internal Server Error');
-      });
-  });
+  serverHandle.server.on('upgrade', (req, socket, head) =>
+    handleTerminalUpgrade({ req, socket, head, channels: serverHandle.channels, hub, getWebSocketServer }));
 
   watchdog = setTimeout(() => {
     shutdown().finally(() => process.exit(0));

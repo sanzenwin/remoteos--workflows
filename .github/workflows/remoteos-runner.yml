@@ -233,7 +233,7 @@ jobs:
             echo "Error: no agent secret was published for session ${SESSION_ID}"
             exit 1
           fi
-          # Mask the envelope before parsing it, then mask the tokens it carries.
+          # Mask the envelope before parsing it, then mask the credentials it carries.
           echo "::add-mask::$RUN_ENV_VAL"
           ENV_FILE="/tmp/remoteos-agent-env"
           printf '%s' "$RUN_ENV_VAL" | node -e '
@@ -243,7 +243,7 @@ jobs:
             const secret = JSON.parse(d || "{}");
             const out = [];
             const push = (k, v) => { if (typeof v === "string" && v !== "") out.push(`${k}=${v}`); };
-            push("AGENT_TOKEN", secret.agentToken);
+            push("CHANNEL_PSK", secret.channelPsk);
             push("TUNNEL_TOKEN", secret.tunnelToken);
             push("TUNNEL_URL", secret.tunnelUrl);
             if (secret.env && typeof secret.env === "object") {
@@ -254,7 +254,7 @@ jobs:
           ' > "$ENV_FILE"
           while IFS= read -r line; do
             case "$line" in
-              AGENT_TOKEN=*|TUNNEL_TOKEN=*) echo "::add-mask::${line#*=}" ;;
+              TUNNEL_TOKEN=*|CHANNEL_PSK=*) echo "::add-mask::${line#*=}" ;;
             esac
           done < "$ENV_FILE"
           cat "$ENV_FILE" >> "$GITHUB_ENV"
@@ -267,7 +267,7 @@ jobs:
           if [ "$OS_TYPE" = "linux" ]; then
             # sudo-rs (Ubuntu 26.04) ignores -E and bare --preserve-env, so pass
             # the names explicitly. Build the list from the live environment so
-            # the agent token, tunnel settings and -e variables all survive;
+            # the channel key, tunnel settings and -e variables all survive;
             # only names reach argv, never values.
             PRESERVE="$(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | paste -sd, -)"
             exec sudo --preserve-env="$PRESERVE" node _remoteos/agent.mjs
