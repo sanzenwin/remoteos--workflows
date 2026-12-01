@@ -959,9 +959,10 @@ export function createAgentServer(options) {
  * ------------------------------------------------------------------------- */
 
 const GRADIO_TUNNEL_ENDPOINT = 'https://api.gradio.app/v3/tunnel-request';
-// frpc's log format is not a contract, so wait only briefly for it before
-// deriving the URL from the tunnel token.
-const GRADIO_LOG_GRACE_MS = 5_000;
+// frpc is started with --sd random, so the server assigns the subdomain and
+// only the log knows it. Give the log a generous window, then fail instead of
+// publishing a guessed URL that cannot work.
+const GRADIO_LOG_GRACE_MS = 30_000;
 const NGROK_TUNNEL_API = 'http://127.0.0.1:4040/api/tunnels';
 const NGROK_POLL_MS = 500;
 const NGROK_TIMEOUT_MS = 60_000;
@@ -1247,14 +1248,16 @@ export class TunnelSupervisor {
     return url;
   }
 
-  #untilUrl(urlPromise, exit) {
-    return Promise.race([
+  async #untilUrl(urlPromise, exit) {
+    const url = await Promise.race([
       urlPromise,
       exit.then((result) => {
         if (result.error) throw result.error;
         throw new Error(`tunnel exited before reporting a url (code ${result.code ?? result.signal})`);
       }),
     ]);
+    if (!url) throw new Error('tunnel did not report a url');
+    return url;
   }
 
   #readTunnelUrl(child) {
@@ -1301,7 +1304,7 @@ export class TunnelSupervisor {
         settled = true;
         cleanup();
       };
-      const timer = setTimeout(() => finish(`https://${this.#token}.gradio.live`), GRADIO_LOG_GRACE_MS);
+      const timer = setTimeout(() => finish(null), GRADIO_LOG_GRACE_MS);
       timer.unref?.();
       const cleanup = () => {
         clearTimeout(timer);
@@ -1376,7 +1379,8 @@ export class TunnelSupervisor {
   }
 
   async #spawnGradio() {
-    const res = await this.#fetchImpl(GRADIO_TUNNEL_ENDPOINT, { method: 'POST' });
+    // The tunnel-request endpoint only answers GET; a POST returns 405.
+    const res = await this.#fetchImpl(GRADIO_TUNNEL_ENDPOINT);
     if (!res.ok) throw new Error(`gradio tunnel request failed (${res.status})`);
 
     const payload = await res.json();
@@ -1391,7 +1395,8 @@ export class TunnelSupervisor {
 
     const args = [
       'http',
-      '-n', this.#token,
+      // frpc requires a proxy name; gradio needs no account, so mint one.
+      '-n', this.#token || randomBytes(24).toString('base64url'),
       '-l', String(this.#port),
       '-i', '127.0.0.1',
       '--uc',
