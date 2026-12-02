@@ -1918,8 +1918,14 @@ export function createTerminalHub(options = {}) {
 
     const cols = Number.isInteger(opts.cols) && opts.cols > 0 ? opts.cols : DEFAULT_COLS;
     const rows = Number.isInteger(opts.rows) && opts.rows > 0 ? opts.rows : DEFAULT_ROWS;
-    const file = opts.command || opts.shell || (process.platform === 'win32' ? 'powershell.exe' : 'bash');
-    const pty = ptyModule.spawn(file, [], {
+    // A command line must be parsed by a shell. Passing it as the executable
+    // makes `execvp("echo hello")` fail with ENOENT; with no command, open the
+    // platform shell directly so an interactive session still works.
+    const defaultShell = process.platform === 'win32' ? 'powershell.exe' : 'bash';
+    const spec = opts.command
+      ? shellSpec(opts.command, opts.shell)
+      : { file: opts.shell || defaultShell, args: [] };
+    const pty = ptyModule.spawn(spec.file, spec.args, {
       name: 'xterm-256color',
       cols,
       rows,
