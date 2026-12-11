@@ -1067,7 +1067,7 @@ export function createAgentServer(options) {
         const stats = await fsp.stat(archive);
         if (!stats.isFile()) throw new HttpError(404, 'not_found', 'batch archive not found');
         if (stats.size > MAX_BATCH_ARCHIVE_BYTES) {
-          throw new HttpError(413, 'payload_too_large', 'batch archive exceeds 64 MiB');
+          throw new HttpError(413, 'payload_too_large', 'batch archive exceeds 65 MiB');
         }
         archiveBytes = await fsp.readFile(archive);
       } catch (err) {
