@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import {
   newHandshake,
   channelFromHandshake,
@@ -147,6 +148,10 @@ const MAX_READ_BYTES = 4 * 1024 * 1024;
 export const PART_SUFFIX = '.rpart';
 export const JOURNAL_SUFFIX = '.rpart.journal';
 export const MAX_CHUNK_BYTES = 16 * 1024 * 1024;
+/** Decompressed ceiling for one content-addressed upload batch. */
+const MAX_BATCH_PLAIN_BYTES = 64 * 1024 * 1024;
+/** Agent-owned scratch space for content-addressed upload batches. */
+export const UPLOAD_CACHE_DIR = path.join(os.tmpdir(), 'remoteos-upload');
 const MAX_WAIT_MS = 25_000;
 const JOB_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const TUNNEL_TYPES = new Set(['gradio', 'ngrok', 'cloudflare']);
@@ -502,6 +507,14 @@ function intParam(url, name) {
   return value;
 }
 
+/** Optional wire encoding; only `gzip` is understood, anything else is 400. */
+function encodingParam(url) {
+  const raw = url.searchParams.get('encoding');
+  if (raw === null || raw === '') return null;
+  if (raw !== 'gzip') throw new HttpError(400, 'bad_encoding', 'unsupported encoding');
+  return raw;
+}
+
 /** ENOENT and ENOTDIR both mean "nothing is at this composite path". */
 function isMissingError(err) {
   return Boolean(err) && (err.code === 'ENOENT' || err.code === 'ENOTDIR');
@@ -550,6 +563,45 @@ async function readChunkBody(req) {
     chunks.push(chunk);
   }
   return Buffer.concat(chunks);
+}
+
+/** Inflate a gzip PUT body, mapping over-cap and bad input to HTTP errors. */
+function decodeRangeBody(body, encoding) {
+  if (encoding !== 'gzip') return body;
+  try {
+    return gunzipSync(body, { maxOutputLength: MAX_CHUNK_BYTES });
+  } catch (err) {
+    if (err && err.code === 'ERR_BUFFER_TOO_LARGE') {
+      throw new HttpError(413, 'payload_too_large', 'chunk exceeds 16 MiB');
+    }
+    throw new HttpError(400, 'bad_encoding', 'invalid gzip body');
+  }
+}
+
+/** Split a batch entry path into safe components, rejecting escapes and NULs. */
+function batchRelative(rel) {
+  if (typeof rel !== 'string' || rel === '') throw new HttpError(400, 'bad_path', 'empty path');
+  if (rel.includes('\0')) throw new HttpError(400, 'bad_path', 'path contains NUL');
+  if (rel.includes('\\')) throw new HttpError(400, 'bad_path', 'path contains a backslash');
+  if (rel.startsWith('/')) throw new HttpError(400, 'bad_path', 'absolute path');
+  const parts = rel.split('/');
+  if (parts.some((part) => part === '' || part === '.' || part === '..')) {
+    throw new HttpError(400, 'bad_path', 'path escapes root');
+  }
+  return parts;
+}
+
+/** Inflate a batch archive, mapping over-cap and bad input to HTTP errors. */
+function decodeBatch(body, encoding) {
+  if (encoding !== 'gzip') return body;
+  try {
+    return gunzipSync(body, { maxOutputLength: MAX_BATCH_PLAIN_BYTES });
+  } catch (err) {
+    if (err && err.code === 'ERR_BUFFER_TOO_LARGE') {
+      throw new HttpError(413, 'payload_too_large', 'batch exceeds 64 MiB');
+    }
+    throw new HttpError(400, 'bad_batch', 'invalid gzip batch');
+  }
 }
 
 /** Coverage comes from the journal only, and only while `.rpart` exists. */
@@ -631,11 +683,20 @@ async function serveFile(req, url) {
   }
 
   const headers = { 'accept-ranges': 'bytes', 'content-type': 'application/octet-stream' };
+  let status;
+  let body;
   if (range) {
     headers['content-range'] = `bytes ${range.start}-${range.end}/${stats.size}`;
-    return { status: 206, headers, body: await readFileRange(file, range.start, range.end) };
+    status = 206;
+    body = await readFileRange(file, range.start, range.end);
+  } else {
+    status = 200;
+    body = await fsp.readFile(file);
   }
-  return { status: 200, headers, body: await fsp.readFile(file) };
+  // Compress after slicing so `content-range` keeps describing plaintext and
+  // the response advertises no `content-encoding`.
+  if (encodingParam(url) === 'gzip') body = gzipSync(body);
+  return { status, headers, body };
 }
 
 const MEMO_LIMIT = 128;
@@ -874,6 +935,11 @@ export function createAgentServer(options) {
       return empty(200);
     }
 
+    if (method === 'GET' && pathname === '/v1/caps') {
+      await ensureDirectory(UPLOAD_CACHE_DIR);
+      return json(200, { gzip: true, batch: true, uploadCache: UPLOAD_CACHE_DIR });
+    }
+
     if (method === 'GET') {
       if (pathname === '/v1/files') return serveFile(req, url);
 
@@ -892,7 +958,8 @@ export function createAgentServer(options) {
       const target = absoluteParam(url, 'path');
       const offset = intParam(url, 'offset');
       const size = intParam(url, 'size');
-      const body = await readChunkBody(req);
+      const encoding = encodingParam(url);
+      const body = decodeRangeBody(await readChunkBody(req), encoding);
       if (body.length !== size) {
         throw new HttpError(400, 'size_mismatch', `body is ${body.length} bytes, expected ${size}`);
       }
@@ -918,6 +985,101 @@ export function createAgentServer(options) {
       }
       await fsp.appendFile(target + JOURNAL_SUFFIX, journalLine(offset, offset + body.length));
       return empty(200);
+    }
+
+    if (method === 'POST' && pathname === '/v1/files/batch') {
+      const reqBody = await readJson(req);
+      const archive = checkAbsolute(reqBody.archive, 'archive');
+      const root = checkAbsolute(reqBody.root, 'root');
+      const encoding = reqBody.encoding === 'raw' ? 'raw' : reqBody.encoding === 'gzip' ? 'gzip' : null;
+      if (encoding === null) throw new HttpError(400, 'bad_encoding', 'encoding must be gzip or raw');
+
+      const marker = archive.endsWith('.bin') ? `${archive.slice(0, -4)}.done.json` : `${archive}.done.json`;
+      const readMarker = async () => {
+        let text;
+        try {
+          text = await fsp.readFile(marker, 'utf8');
+        } catch (err) {
+          if (isMissingError(err)) return null;
+          throw err;
+        }
+        try {
+          const parsed = JSON.parse(text);
+          if (!Number.isInteger(parsed.files) || !Number.isInteger(parsed.bytes)) return null;
+          return parsed;
+        } catch {
+          return null;
+        }
+      };
+
+      const done = await readMarker();
+      if (done) {
+        await removeIfExists(archive);
+        return json(200, done);
+      }
+
+      let archiveBytes;
+      try {
+        archiveBytes = await fsp.readFile(archive);
+      } catch (err) {
+        if (!isMissingError(err)) throw err;
+        const raced = await readMarker();
+        if (raced) return json(200, raced);
+        throw new HttpError(404, 'not_found', 'batch archive not found');
+      }
+
+      const plain = decodeBatch(archiveBytes, encoding);
+      if (plain.length < 4) throw new HttpError(400, 'bad_batch', 'missing manifest length');
+      const manifestLength = plain.readUInt32BE(0);
+      if (manifestLength > plain.length - 4) throw new HttpError(400, 'bad_batch', 'manifest length exceeds body');
+      let manifest;
+      try {
+        manifest = JSON.parse(plain.subarray(4, 4 + manifestLength).toString('utf8'));
+      } catch {
+        throw new HttpError(400, 'bad_batch', 'invalid manifest JSON');
+      }
+      if (!manifest || manifest.v !== 1 || !Array.isArray(manifest.files)) {
+        throw new HttpError(400, 'bad_batch', 'invalid manifest');
+      }
+
+      // Validate every entry before touching the tree: a bad name must leave the
+      // destination exactly as it was.
+      const seen = new Set();
+      const entries = [];
+      let total = 0;
+      for (const file of manifest.files) {
+        const parts = batchRelative(file?.path);
+        if (seen.has(file.path)) throw new HttpError(400, 'bad_path', 'duplicate path');
+        seen.add(file.path);
+        if (!Number.isInteger(file.size) || file.size < 0) {
+          throw new HttpError(400, 'bad_batch', 'invalid file size');
+        }
+        total += file.size;
+        entries.push({ parts, path: file.path, size: file.size });
+      }
+      if (4 + manifestLength + total !== plain.length) {
+        throw new HttpError(400, 'bad_batch', 'container length does not match the manifest');
+      }
+
+      let offset = 4 + manifestLength;
+      let files = 0;
+      let bytes = 0;
+      try {
+        for (const entry of entries) {
+          const target = path.join(root, ...entry.parts);
+          await ensureDirectory(path.dirname(target));
+          await fsp.writeFile(target, plain.subarray(offset, offset + entry.size));
+          offset += entry.size;
+          files += 1;
+          bytes += entry.size;
+        }
+      } catch {
+        throw new HttpError(500, 'write_failed', 'could not write batch entry');
+      }
+
+      await fsp.writeFile(marker, JSON.stringify({ files, bytes }));
+      await removeIfExists(archive);
+      return json(200, { files, bytes });
     }
 
     if (method === 'POST' && pathname === '/v1/files/complete') {
