@@ -150,6 +150,8 @@ export const JOURNAL_SUFFIX = '.rpart.journal';
 export const MAX_CHUNK_BYTES = 16 * 1024 * 1024;
 /** Decompressed ceiling for one content-addressed upload batch. */
 const MAX_BATCH_PLAIN_BYTES = 64 * 1024 * 1024;
+/** Gzip can exceed its input by a few bytes; bound the archive before reading it. */
+const MAX_BATCH_ARCHIVE_BYTES = MAX_BATCH_PLAIN_BYTES + 1024 * 1024;
 /** Agent-owned scratch space for content-addressed upload batches. */
 export const UPLOAD_CACHE_DIR = path.join(os.tmpdir(), 'remoteos-upload');
 const MAX_WAIT_MS = 25_000;
@@ -995,6 +997,10 @@ export function createAgentServer(options) {
       if (encoding === null) throw new HttpError(400, 'bad_encoding', 'encoding must be gzip or raw');
 
       const marker = archive.endsWith('.bin') ? `${archive.slice(0, -4)}.done.json` : `${archive}.done.json`;
+      // A marker records the destination it completed. A retry can then skip the
+      // unpack, but the same content delivered to another root (or to a root
+      // whose files were removed) must still be unpacked. A missing or torn
+      // marker is a miss, never a reason to report success.
       const readMarker = async () => {
         let text;
         try {
@@ -1003,28 +1009,74 @@ export function createAgentServer(options) {
           if (isMissingError(err)) return null;
           throw err;
         }
+        let parsed;
         try {
-          const parsed = JSON.parse(text);
-          if (!Number.isInteger(parsed.files) || !Number.isInteger(parsed.bytes)) return null;
-          return parsed;
+          parsed = JSON.parse(text);
         } catch {
           return null;
         }
+        if (!parsed || parsed.v !== 2 || typeof parsed.root !== 'string'
+          || !Array.isArray(parsed.entries) || !Number.isInteger(parsed.bytes) || parsed.bytes < 0) {
+          return null;
+        }
+        const markerEntries = [];
+        let total = 0;
+        for (const entry of parsed.entries) {
+          if (!Array.isArray(entry) || entry.length !== 2) return null;
+          let parts;
+          try {
+            parts = batchRelative(entry[0]);
+          } catch {
+            return null;
+          }
+          const size = entry[1];
+          if (!Number.isInteger(size) || size < 0) return null;
+          total += size;
+          markerEntries.push({ parts, size });
+        }
+        if (total !== parsed.bytes) return null;
+        return { root: path.normalize(parsed.root), entries: markerEntries, bytes: parsed.bytes };
+      };
+
+      // Answer from the marker only while the destination still holds exactly
+      // the recorded files; otherwise the caller has to unpack the archive.
+      const markerAnswer = async (done) => {
+        if (done === null || done.root !== root) return null;
+        for (const entry of done.entries) {
+          let stats;
+          try {
+            stats = await fsp.stat(path.join(root, ...entry.parts));
+          } catch (err) {
+            if (isMissingError(err)) return null;
+            throw err;
+          }
+          if (!stats.isFile() || stats.size !== entry.size) return null;
+        }
+        return { files: done.entries.length, bytes: done.bytes };
       };
 
       const done = await readMarker();
-      if (done) {
+      const answered = await markerAnswer(done);
+      if (answered !== null) {
         await removeIfExists(archive);
-        return json(200, done);
+        return json(200, answered);
       }
 
       let archiveBytes;
       try {
+        const stats = await fsp.stat(archive);
+        if (!stats.isFile()) throw new HttpError(404, 'not_found', 'batch archive not found');
+        if (stats.size > MAX_BATCH_ARCHIVE_BYTES) {
+          throw new HttpError(413, 'payload_too_large', 'batch archive exceeds 64 MiB');
+        }
         archiveBytes = await fsp.readFile(archive);
       } catch (err) {
         if (!isMissingError(err)) throw err;
-        const raced = await readMarker();
-        if (raced) return json(200, raced);
+        const raced = await markerAnswer(await readMarker());
+        if (raced !== null) return json(200, raced);
+        if (done !== null) {
+          throw new HttpError(409, 'batch_stale', 'batch archive is gone and the destination no longer matches');
+        }
         throw new HttpError(404, 'not_found', 'batch archive not found');
       }
 
@@ -1077,7 +1129,12 @@ export function createAgentServer(options) {
         throw new HttpError(500, 'write_failed', 'could not write batch entry');
       }
 
-      await fsp.writeFile(marker, JSON.stringify({ files, bytes }));
+      await fsp.writeFile(marker, JSON.stringify({
+        v: 2,
+        root,
+        entries: entries.map((entry) => [entry.path, entry.size]),
+        bytes,
+      }));
       await removeIfExists(archive);
       return json(200, { files, bytes });
     }
